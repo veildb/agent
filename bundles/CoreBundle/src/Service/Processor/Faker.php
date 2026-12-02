@@ -70,6 +70,11 @@ class Faker
             return $result->format($format);
         }
 
+        // (string)false is '', which boolean and integer columns reject.
+        if (is_bool($result)) {
+            return $result ? '1' : '0';
+        }
+
         $value = (string)$result;
         if ($maxLength) {
             $value = mb_substr($value, 0, $maxLength);
