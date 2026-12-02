@@ -124,6 +124,9 @@ abstract class AbstractEngineProcessor implements EngineInterface
                 if (isset($fkByColumn[$column['name']])) {
                     $columnData['foreign_key'] = $fkByColumn[$column['name']];
                 }
+                if ($column['nullable'] ?? false) {
+                    $columnData['nullable'] = true;
+                }
                 $dbSchema[$table['name']][$column['name']] = $columnData;
             }
         }
@@ -242,6 +245,108 @@ abstract class AbstractEngineProcessor implements EngineInterface
     protected function isUniqueMethod(string $fakeMethod): bool
     {
         return in_array($fakeMethod, ['email', 'safeEmail']);
+    }
+
+    /**
+     * Generate and insert synthetic rows into a table.
+     *
+     * Columns listed in the rule are populated using their specified method (fake/update).
+     * FK columns not listed in the rule are auto-filled with a random existing value from the
+     * referenced table. PK columns are skipped (assumed auto-increment).
+     *
+     * @param string $table
+     * @param array  $rule  Must contain: columns (array), rowCount (int). Optional: order (int).
+     *
+     * @return void
+     */
+    protected function syntheticData(string $table, array $rule): void
+    {
+        $this->logDebug("Start synthetic_data: {$table}");
+
+        $rowCount    = (int)($rule['rowCount'] ?? 1);
+        $columnRules = $rule['columns'] ?? [];
+
+        // Index column rules by column name for quick lookup
+        $columnRulesByName = [];
+        foreach ($columnRules as $colRule) {
+            $columnRulesByName[$colRule['name']] = $colRule;
+        }
+
+        $schemaBuilder = $this->connection->getSchemaBuilder();
+
+        // Collect FK columns for this table
+        $fkColumns = [];
+        foreach ($schemaBuilder->getForeignKeys($table) as $fk) {
+            foreach ($fk['columns'] as $i => $col) {
+                $fkColumns[$col] = [
+                    'foreign_table'  => $fk['foreign_table'],
+                    'foreign_column' => $fk['foreign_columns'][$i] ?? $fk['foreign_columns'][0],
+                ];
+            }
+        }
+
+        // Collect PK columns to skip them during insert
+        $pkColumns = [];
+        foreach ($schemaBuilder->getIndexes($table) as $index) {
+            if ($index['primary']) {
+                $pkColumns = array_flip($index['columns']);
+                break;
+            }
+        }
+
+        // Pre-fetch existing IDs for FK columns that are not covered by the rule
+        $fkValues = [];
+        foreach ($fkColumns as $col => $fk) {
+            if (!isset($columnRulesByName[$col]) && !isset($pkColumns[$col])) {
+                $fkValues[$col] = $this->connection
+                    ->table($fk['foreign_table'])
+                    ->pluck($fk['foreign_column'])
+                    ->toArray();
+            }
+        }
+
+        $rows = [];
+        for ($i = 0; $i < $rowCount; $i++) {
+            $rowData = [];
+
+            foreach ($columnRules as $colRule) {
+                $colName = $colRule['name'];
+
+                if (isset($pkColumns[$colName])) {
+                    continue;
+                }
+
+                $value = match ($colRule['method']) {
+                    'fake'   => $this->faker->generateFake(
+                        $colRule['value'],
+                        $colRule['options'] ?? [],
+                    ),
+                    'update' => (string)$colRule['value'],
+                    default  => null,
+                };
+
+                if ($value !== null) {
+                    $rowData[$colName] = $value;
+                }
+            }
+
+            // Fill FK columns not covered by the rule with a random referenced value
+            foreach ($fkValues as $col => $ids) {
+                if (!empty($ids)) {
+                    $rowData[$col] = $ids[array_rand($ids)];
+                }
+            }
+
+            $rows[] = $rowData;
+        }
+
+        $this->connection->beginTransaction();
+        foreach (array_chunk($rows, 1000) as $chunk) {
+            $this->connection->table($table)->insert($chunk);
+        }
+        $this->connection->commit();
+
+        $this->logDebug("Finish synthetic_data: {$table} ({$rowCount} rows)");
     }
 
     /**
