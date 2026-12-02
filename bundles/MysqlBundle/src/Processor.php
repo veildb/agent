@@ -29,7 +29,17 @@ class Processor extends AbstractEngineProcessor implements EngineInterface
         $this->connection = $this->getDbConnection($dbDataManager);
         $this->connection->statement('SET FOREIGN_KEY_CHECKS = 0');
 
+        $syntheticDataRules = [];
+
         foreach ($dbDataManager->getIterableRules() as $table => $rule) {
+            if (($rule['method'] ?? '') === 'synthetic_data') {
+                $tableName = is_string($table) ? $table : ($rule['table'] ?? '');
+                if ($tableName !== '') {
+                    $syntheticDataRules[$tableName] = $rule;
+                }
+                continue;
+            }
+
             $this->dataProcessor = $this->dataProcessorFactory->create(
                 $table,
                 $rule,
@@ -38,6 +48,12 @@ class Processor extends AbstractEngineProcessor implements EngineInterface
             );
 
             $this->processTable($table, $rule);
+        }
+
+        uasort($syntheticDataRules, fn($a, $b) => ($a['order'] ?? 0) <=> ($b['order'] ?? 0));
+
+        foreach ($syntheticDataRules as $table => $rule) {
+            $this->syntheticData($table, $rule);
         }
 
         $this->connection->statement('SET FOREIGN_KEY_CHECKS = 1');
